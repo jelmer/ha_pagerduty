@@ -77,7 +77,7 @@ class PagerDutyDataUpdateCoordinator(DataUpdateCoordinator):
             )
             _LOGGER.debug(f"Fetched incidents. Sample: {incidents[:2]}")
 
-            on_call_schedules = await self.hass.async_add_executor_job(
+            on_call_schedules, on_calls = await self.hass.async_add_executor_job(
                 self.fetch_on_call_schedules,
                 user_id,
                 str(dt_util.DEFAULT_TIME_ZONE),
@@ -88,6 +88,7 @@ class PagerDutyDataUpdateCoordinator(DataUpdateCoordinator):
                 "services": services,
                 "incidents": incidents,
                 "on_call_schedules": on_call_schedules,
+                "on_calls": on_calls,
             }
         except Exception as e:
             # The coordinator logs the failure, once, when it starts failing.
@@ -183,7 +184,7 @@ class PagerDutyDataUpdateCoordinator(DataUpdateCoordinator):
                     f"Fetched schedule for schedule_id {schedule_id}: {schedule_data}"
                 )
 
-        return schedules
+        return schedules, on_calls_data
 
     def fetch_services(self, team_ids):
         """Fetch services for given team IDs, or all services without them."""
