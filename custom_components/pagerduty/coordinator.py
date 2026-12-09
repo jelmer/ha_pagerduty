@@ -7,7 +7,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
-from pagerduty import Error
+from pagerduty import Error, HttpError
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,6 +22,7 @@ class PagerDutyDataUpdateCoordinator(DataUpdateCoordinator):
         self.session = session
         self.ignored_team_ids = set(ignored_team_ids)
         self.teams = {}
+        self._warned_unfetchable_schedule_ids: set[str] = set()
         _LOGGER.debug(f"Ignored teams: {ignored_team_ids}")
 
         super().__init__(
@@ -76,7 +77,7 @@ class PagerDutyDataUpdateCoordinator(DataUpdateCoordinator):
             )
             _LOGGER.debug(f"Fetched incidents. Sample: {incidents[:2]}")
 
-            on_call_schedules = await self.hass.async_add_executor_job(
+            on_call_schedules, on_calls = await self.hass.async_add_executor_job(
                 self.fetch_on_call_schedules,
                 user_id,
                 str(dt_util.DEFAULT_TIME_ZONE),
@@ -87,6 +88,7 @@ class PagerDutyDataUpdateCoordinator(DataUpdateCoordinator):
                 "services": services,
                 "incidents": incidents,
                 "on_call_schedules": on_call_schedules,
+                "on_calls": on_calls,
             }
         except Exception as e:
             # The coordinator logs the failure, once, when it starts failing.
@@ -155,16 +157,34 @@ class PagerDutyDataUpdateCoordinator(DataUpdateCoordinator):
         }
         for schedule_id in unique_schedule_ids:
             schedule_url = f"/schedules/{schedule_id}"
-            schedule_data = self.session.rget(
-                schedule_url, params=schedule_params
-            )
+            try:
+                schedule_data = self.session.rget(
+                    schedule_url, params=schedule_params
+                )
+            except HttpError as err:
+                # Some schedules (e.g. shift-based ones) are not available
+                # through the v2 Schedules endpoint and return 4xx. Skip
+                # those rather than failing the entire update.
+                status = err.response.status_code
+                if 400 <= status < 500:
+                    if schedule_id not in self._warned_unfetchable_schedule_ids:
+                        self._warned_unfetchable_schedule_ids.add(schedule_id)
+                        _LOGGER.warning(
+                            "Skipping schedule %s: PagerDuty returned "
+                            "HTTP %s (%s)",
+                            schedule_id,
+                            status,
+                            err,
+                        )
+                    continue
+                raise
             if schedule_data:
                 schedules.append(schedule_data)
                 _LOGGER.debug(
                     f"Fetched schedule for schedule_id {schedule_id}: {schedule_data}"
                 )
 
-        return schedules
+        return schedules, on_calls_data
 
     def fetch_services(self, team_ids):
         """Fetch services for given team IDs, or all services without them."""

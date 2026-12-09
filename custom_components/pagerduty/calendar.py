@@ -21,8 +21,24 @@ class PagerDutyCalendarData:
         """Fetch all events from the coordinator data."""
         self.events.clear()
         new_schedules = self.coordinator.data.get("on_call_schedules", [])
+        covered_schedule_ids = {
+            schedule["id"] for schedule in new_schedules if schedule.get("id")
+        }
         for schedule_details in new_schedules:
             self._process_schedule(schedule_details)
+
+        # Fall back to the raw /oncalls entries for schedules whose detail
+        # could not be fetched (e.g. shift-based schedules, which the v2
+        # Schedules API refuses to serve). Without this, users on such
+        # schedules would be reported as not on-call.
+        for on_call in self.coordinator.data.get("on_calls", []):
+            schedule = on_call.get("schedule") or {}
+            schedule_id = schedule.get("id")
+            if not schedule_id or schedule_id in covered_schedule_ids:
+                continue
+            if on_call.get("user", {}).get("id") != self.user_id:
+                continue
+            self._add_oncall_event(on_call, schedule)
         return self.events
 
     def _process_schedule(self, schedule_details):
@@ -42,6 +58,31 @@ class PagerDutyCalendarData:
         end = self._parse_datetime(entry.get("end"))
         event = self._create_event(entry, schedule_details, start, end)
         self.events.append(event)
+
+    def _add_oncall_event(self, on_call, schedule):
+        """Build an event from a raw /oncalls record.
+
+        Used when the per-schedule detail could not be fetched. The /oncalls
+        response is lossier (no future shift layering) but covers the key
+        "am I on-call right now?" case.
+        """
+        start = self._parse_datetime(on_call.get("start"))
+        end = self._parse_datetime(on_call.get("end"))
+        if start is None or end is None:
+            return
+        user = on_call.get("user") or {}
+        schedule_id = schedule["id"]
+        uid = f"{schedule_id}-oncall-{start.isoformat()}"
+        self.events.append(
+            CalendarEvent(
+                summary=schedule.get("summary", "On-call"),
+                start=start,
+                end=end,
+                location=user.get("summary", ""),
+                description=f"Schedule ID: {schedule_id}",
+                uid=uid,
+            )
+        )
 
     def _create_event(self, entry, schedule_details, start, end):
         """Create a new CalendarEvent from a schedule entry."""
