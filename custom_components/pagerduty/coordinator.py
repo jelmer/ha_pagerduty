@@ -7,7 +7,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
-from pagerduty import Error
+from pagerduty import Error, HttpError
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,6 +22,7 @@ class PagerDutyDataUpdateCoordinator(DataUpdateCoordinator):
         self.session = session
         self.ignored_team_ids = set(ignored_team_ids)
         self.teams = {}
+        self._warned_unfetchable_schedule_ids: set[str] = set()
         _LOGGER.debug(f"Ignored teams: {ignored_team_ids}")
 
         super().__init__(
@@ -155,9 +156,27 @@ class PagerDutyDataUpdateCoordinator(DataUpdateCoordinator):
         }
         for schedule_id in unique_schedule_ids:
             schedule_url = f"/schedules/{schedule_id}"
-            schedule_data = self.session.rget(
-                schedule_url, params=schedule_params
-            )
+            try:
+                schedule_data = self.session.rget(
+                    schedule_url, params=schedule_params
+                )
+            except HttpError as err:
+                # Some schedules (e.g. shift-based ones) are not available
+                # through the v2 Schedules endpoint and return 4xx. Skip
+                # those rather than failing the entire update.
+                status = err.response.status_code
+                if 400 <= status < 500:
+                    if schedule_id not in self._warned_unfetchable_schedule_ids:
+                        self._warned_unfetchable_schedule_ids.add(schedule_id)
+                        _LOGGER.warning(
+                            "Skipping schedule %s: PagerDuty returned "
+                            "HTTP %s (%s)",
+                            schedule_id,
+                            status,
+                            err,
+                        )
+                    continue
+                raise
             if schedule_data:
                 schedules.append(schedule_data)
                 _LOGGER.debug(
